@@ -1727,7 +1727,7 @@ dependencies = [
 
 [[package]]
 name = "muxshed-api"
-version = "1.8.5"
+version = "1.9.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1764,7 +1764,7 @@ dependencies = [
 
 [[package]]
 name = "muxshed-common"
-version = "1.8.5"
+version = "1.9.0"
 dependencies = [
  "chrono",
  "serde",
@@ -1776,7 +1776,7 @@ dependencies = [
 
 [[package]]
 name = "muxshed-processor"
-version = "1.8.5"
+version = "1.9.0"
 dependencies = [
  "async-trait",
  "chrono",
