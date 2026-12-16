@@ -5,6 +5,8 @@
 	import { createMicMeter, type MicMeterHandle } from '$lib/audio/mic-meter';
 	import type { EffectsMode } from '$lib/video-effects/background-processor';
 	import type { MediapipeBlurProcessor } from '$lib/video-effects/mediapipe-segmenter';
+	import { CallMesh, waitForIceGathering, type CallParticipant, type CallTile } from '$lib/call';
+	import CallTileView from '../../../components/CallTile.svelte';
 
 	const token = $derived(page.params.token);
 
@@ -25,6 +27,13 @@
 
 	let iceServers: RTCIceServer[] = [];
 	let pc: RTCPeerConnection | null = null;
+
+	// Return feeds: everyone this guest can see and hear (never themselves).
+	let mesh: CallMesh | null = null;
+	let callTiles = $state<CallTile[]>([]);
+	let onAir = $state(true);
+	let privateTalk = $state(false);
+	let callTimer: ReturnType<typeof setInterval> | null = null;
 
 	// Explicit media state (SPEC)
 	let rawStream = $state<MediaStream | null>(null);
@@ -68,10 +77,44 @@
 
 	onMount(init);
 	onDestroy(() => {
+		stopCall();
 		teardownMedia();
 		pc?.close();
 		pc = null;
 	});
+
+	function startCall() {
+		if (mesh) return;
+		mesh = new CallMesh({
+			urlFor: (id) => `/api/v1/guest/${token}/whep/${id}`,
+			iceServers,
+			onChange: (tiles) => (callTiles = tiles)
+		});
+		pollCall();
+		callTimer = setInterval(pollCall, 2000);
+	}
+
+	async function pollCall() {
+		try {
+			const res = await fetch(`/api/v1/guest/${token}/call`);
+			if (!res.ok) return;
+			const view: { on_air: boolean; private: boolean; participants: CallParticipant[] } =
+				await res.json();
+			onAir = view.on_air;
+			privateTalk = view.private;
+			mesh?.sync(view.participants);
+		} catch {
+			// Transient; the next poll retries.
+		}
+	}
+
+	function stopCall() {
+		if (callTimer) clearInterval(callTimer);
+		callTimer = null;
+		mesh?.close();
+		mesh = null;
+		callTiles = [];
+	}
 
 	async function init() {
 		mode = 'loading';
@@ -292,22 +335,6 @@
 		microphoneTrack = null;
 	}
 
-	function waitForIceGathering(peer: RTCPeerConnection, timeoutMs = 3000): Promise<void> {
-		if (peer.iceGatheringState === 'complete') return Promise.resolve();
-		return new Promise((resolve) => {
-			const finish = () => {
-				peer.removeEventListener('icegatheringstatechange', check);
-				clearTimeout(timer);
-				resolve();
-			};
-			const check = () => {
-				if (peer.iceGatheringState === 'complete') finish();
-			};
-			const timer = setTimeout(finish, timeoutMs);
-			peer.addEventListener('icegatheringstatechange', check);
-		});
-	}
-
 	async function join() {
 		const videoTrack = outboundVideoTrack();
 		if (!videoTrack || !microphoneTrack) return;
@@ -322,10 +349,12 @@
 				const s = pc?.connectionState;
 				if (s === 'connected') {
 					mode = 'live';
+					startCall();
 				} else if (s === 'failed') {
 					message = 'Connection failed — check your network, or set a TURN server.';
 					mode = 'error';
 				} else if ((s === 'disconnected' || s === 'closed') && mode === 'live') {
+					stopCall();
 					mode = 'ready';
 				}
 			};
@@ -365,6 +394,7 @@
 	}
 
 	function disconnect() {
+		stopCall();
 		pc?.close();
 		pc = null;
 		mode = 'ready';
@@ -411,13 +441,38 @@
 					</span>
 				</div>
 				{#if mode === 'live'}
-					<span class="pill pill--live"><span class="tally">●</span> ON AIR</span>
+					{#if onAir}
+						<span class="pill pill--live"><span class="tally">●</span> ON AIR</span>
+					{:else}
+						<span class="pill pill--idle">○ GREEN ROOM</span>
+					{/if}
 				{:else if mode === 'joining'}
 					<span class="pill pill--idle animate-pulse">○ connecting</span>
 				{:else}
 					<span class="pill pill--idle">○ {guestName}</span>
 				{/if}
 			</header>
+
+			{#if mode === 'live'}
+				{#if !onAir}
+					<p class="panel panel__body text-center text-sm text-warning">
+						You're in the green room. Only the host can see and hear you.
+					</p>
+				{:else if privateTalk}
+					<p class="panel panel__body text-center text-sm text-amber-dim">
+						The host is talking to you privately.
+					</p>
+				{/if}
+				{#if callTiles.length > 0}
+					<div class="grid gap-2 sm:grid-cols-2">
+						{#each callTiles as t (t.participant.feed)}
+							<CallTileView participant={t.participant} stream={t.stream} />
+						{/each}
+					</div>
+				{:else}
+					<p class="text-center text-[12px] text-amber-muted">Waiting for the host and other guests…</p>
+				{/if}
+			{/if}
 
 			<div
 				class="scanlines-well relative w-full overflow-hidden rounded-md border border-border"
@@ -515,13 +570,14 @@
 			{#if mode === 'ready'}
 				<button class="btn btn--go w-full" onclick={join}>● Join the broadcast</button>
 				<p class="text-center text-[12px] text-amber-muted">
-					Pick your camera and mic above, then join when you're ready.
+					Pick your camera and mic above, then join when you're ready. Use headphones so the others
+					don't hear themselves through your mic.
 				</p>
 			{:else if mode === 'joining'}
 				<p class="text-center text-sm text-amber-dim animate-pulse">Connecting…</p>
 				<button class="btn w-full" onclick={disconnect}>Cancel</button>
 			{:else if mode === 'live'}
-				<p class="text-center text-sm text-live-glow">● You are live in the studio.</p>
+				<p class="text-center text-sm text-live-glow">● You are connected to the studio.</p>
 				<button class="btn btn--danger w-full" onclick={disconnect}>Disconnect</button>
 			{:else if mode === 'pending'}
 				<div class="panel">

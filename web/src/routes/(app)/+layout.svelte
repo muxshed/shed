@@ -147,6 +147,7 @@
 		{ href: '/library', label: 'Library' },
 		{ href: '/destinations', label: 'Destinations' },
 		{ href: '/guests', label: 'Guests' },
+		{ href: '/talkback', label: 'Talkback' },
 		{ href: '/channel', label: 'Channel' },
 		{ href: '/settings', label: 'Settings' },
 	];

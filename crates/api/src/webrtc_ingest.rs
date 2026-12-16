@@ -8,6 +8,7 @@
 //! — so a WHIP publisher (OBS/hardware over H.264, or a browser over VP8)
 //! becomes an ordinary, switchable Source. Both the persistent WHIP ingest
 //! source (`routes::whip`) and the guest invite flow (`guest_webrtc`) call this.
+//! A guest's RTP is also fanned out to the two-way call (`crate::call`).
 
 use bytes::Bytes;
 use std::process::Stdio;
@@ -35,6 +36,7 @@ use webrtc::rtp_transceiver::rtp_codec::{
 use webrtc::track::track_remote::TrackRemote;
 use webrtc::util::Marshal;
 
+use crate::call::{Feed, OPUS_SILENCE};
 use crate::routes::output::OutputConfig;
 use crate::state::AppState;
 
@@ -133,6 +135,7 @@ pub async fn start_ingest(
     source_id: Uuid,
     offer_sdp: String,
     kind: IngestKind,
+    feed: Option<Arc<Feed>>,
 ) -> Result<String, String> {
     // Log the publisher's offered video codecs so codec-negotiation failures are
     // diagnosable — e.g. exactly which H.264 profile-level-id an encoder like OBS
@@ -225,6 +228,7 @@ pub async fn start_ingest(
                         public_tx.clone(),
                         pump_started.clone(),
                         kind,
+                        feed.clone(),
                     );
                 }
             }
@@ -270,6 +274,7 @@ fn forward_track(
     public_tx: broadcast::Sender<Bytes>,
     ffmpeg_started: Arc<std::sync::atomic::AtomicBool>,
     kind: IngestKind,
+    feed: Option<Arc<Feed>>,
 ) {
     tokio::spawn(async move {
         let kind_label = if is_video { "video" } else { "audio" };
@@ -287,8 +292,12 @@ fn forward_track(
                     return;
                 }
             };
-            let codec = VideoCodec::from_mime(&track.codec().capability.mime_type);
+            let capability = track.codec().capability;
+            let codec = VideoCodec::from_mime(&capability.mime_type);
             let pt = codec.payload_type();
+            if let Some(f) = &feed {
+                f.set_codec(RTPCodecType::Video, capability);
+            }
 
             // Start ffmpeg once, now that the negotiated codec is known.
             if ffmpeg_started
@@ -311,12 +320,20 @@ fn forward_track(
                 }
             }
 
-            // Drive periodic keyframe requests (VP8 and H.264 both decode from one).
+            // Drive periodic keyframe requests (VP8 and H.264 both decode from
+            // one), and send one at once when a call subscriber needs it.
             let ssrc = track.ssrc();
             let pli = pli_pc.clone();
+            let pli_feed = feed.clone();
             tokio::spawn(async move {
                 loop {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    match &pli_feed {
+                        Some(f) => tokio::select! {
+                            _ = f.keyframe_wanted() => {}
+                            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                        },
+                        None => tokio::time::sleep(Duration::from_secs(2)).await,
+                    }
                     let Some(pc) = pli.upgrade() else { break };
                     if pc
                         .write_rtcp(&[Box::new(PictureLossIndication {
@@ -335,6 +352,9 @@ fn forward_track(
             let mut n: u64 = 0;
             let mut packet = first;
             loop {
+                if let Some(f) = &feed {
+                    f.push(RTPCodecType::Video, &packet);
+                }
                 packet.header.payload_type = pt;
                 if let Ok(raw) = packet.marshal() {
                     if fwd.send_to(&raw, &addr).await.is_err() {
@@ -352,6 +372,16 @@ fn forward_track(
             let addr = format!("127.0.0.1:{}", audio_port);
             let mut n: u64 = 0;
             while let Ok((mut packet, _)) = track.read_rtp().await {
+                if let Some(f) = &feed {
+                    if n == 0 {
+                        f.set_codec(RTPCodecType::Audio, track.codec().capability);
+                    }
+                    f.push(RTPCodecType::Audio, &packet);
+                    // A guest in the green room must not reach program.
+                    if !state.call.on_air(f.id) {
+                        packet.payload = Bytes::from_static(&OPUS_SILENCE);
+                    }
+                }
                 packet.header.payload_type = OPUS_PT;
                 if let Ok(raw) = packet.marshal() {
                     if fwd.send_to(&raw, &addr).await.is_err() {
@@ -365,7 +395,7 @@ fn forward_track(
     });
 }
 
-async fn build_peer(state: &AppState) -> Result<Arc<RTCPeerConnection>, String> {
+pub(crate) async fn build_peer(state: &AppState) -> Result<Arc<RTCPeerConnection>, String> {
     let mut m = MediaEngine::default();
     m.register_codec(
         RTCRtpCodecParameters {
@@ -707,6 +737,7 @@ pub async fn stop_ingest(state: &AppState, source_id: &Uuid, kind: IngestKind) {
     });
 
     if kind == IngestKind::Guest {
+        state.call.unpublish_source(source_id).await;
         let sid = source_id.to_string();
         let _ = sqlx::query("DELETE FROM sources WHERE id = ?")
             .bind(&sid)

@@ -1,6 +1,7 @@
 // Licensed under the GNU Affero General Public License v3.0 — see LICENSE.
 
 pub mod auth;
+pub mod call;
 pub mod channel_hls;
 pub mod openapi;
 pub mod egress;

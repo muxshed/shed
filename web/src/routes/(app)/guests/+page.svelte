@@ -10,7 +10,8 @@
 	let creating = $state(false);
 	let copied = $state<string | null>(null);
 
-	// TURN / connectivity
+	// STUN / TURN connectivity
+	let stunUrl = $state('');
 	let turnUrl = $state('');
 	let turnUser = $state('');
 	let turnCred = $state('');
@@ -32,6 +33,8 @@
 	async function loadTurn() {
 		try {
 			const cfg = await api.getWebrtcConfig();
+			const stun = cfg.ice_servers.find((s) => (s.urls[0] ?? '').startsWith('stun'));
+			stunUrl = stun?.urls[0] ?? '';
 			const turn = cfg.ice_servers.find((s) => (s.urls[0] ?? '').startsWith('turn'));
 			if (turn) {
 				turnUrl = turn.urls[0] ?? '';
@@ -47,7 +50,8 @@
 		e.preventDefault();
 		savingTurn = true;
 		try {
-			const ice: IceServer[] = [{ urls: ['stun:stun.l.google.com:19302'] }];
+			const ice: IceServer[] = [];
+			if (stunUrl.trim()) ice.push({ urls: [stunUrl.trim()] });
 			if (turnUrl.trim()) {
 				ice.push({
 					urls: [turnUrl.trim()],
@@ -93,9 +97,13 @@
 		return `${location.origin}/guest/${token}`;
 	}
 
-	async function copy(token: string) {
-		await navigator.clipboard.writeText(linkFor(token));
-		copied = token;
+	function feedFor(feedToken: string): string {
+		return `${location.origin}/feed/${feedToken}`;
+	}
+
+	async function copy(link: string) {
+		await navigator.clipboard.writeText(link);
+		copied = link;
 		setTimeout(() => (copied = null), 1500);
 	}
 </script>
@@ -113,6 +121,8 @@
 			</form>
 			<p class="mt-3 text-[12px] text-amber-muted">
 				Send the generated link to your guest. They open it, allow camera/mic, and join the studio.
+				Talk to them from <a class="underline" href="/talkback">Talkback</a>. To use a guest in OBS,
+				add their OBS link as a Browser source and tick "Control audio via OBS".
 			</p>
 		</div>
 	</section>
@@ -133,8 +143,14 @@
 						</div>
 						<input class="input flex-1 sm:mx-3" readonly value={linkFor(g.token)} />
 						<div class="flex gap-2">
-							<button class="btn btn--ghost" onclick={() => copy(g.token)}
-								>{copied === g.token ? '✓ Copied' : 'Copy link'}</button
+							<button class="btn btn--ghost" onclick={() => copy(linkFor(g.token))}
+								>{copied === linkFor(g.token) ? '✓ Copied' : 'Copy link'}</button
+							>
+							<button
+								class="btn btn--ghost"
+								title="Browser source for OBS: this guest's camera and mic"
+								onclick={() => copy(feedFor(g.feed_token))}
+								>{copied === feedFor(g.feed_token) ? '✓ Copied' : 'OBS link'}</button
 							>
 							<button class="btn btn--danger" onclick={() => remove(g.id)}>Delete</button>
 						</div>
@@ -145,14 +161,23 @@
 	</section>
 
 	<section class="panel">
-		<div class="panel__head">▮ Connectivity (TURN)</div>
+		<div class="panel__head">▮ Connectivity (STUN / TURN)</div>
 		<div class="panel__body">
 			<p class="mb-3 text-[12px] text-amber-muted">
-				Guests on the same network connect over STUN (always on). Guests behind strict NAT need a
-				TURN relay — point this at your own <span class="text-amber-dim">coturn</span> server. Leave
-				blank to use STUN only.
+				Guests on the same network as Muxshed need neither. Guests elsewhere need STUN, and those
+				behind strict NAT also need TURN. Point both at your own
+				<span class="text-amber-dim">coturn</span> server. Only the servers listed here are used.
 			</p>
 			<form onsubmit={saveTurn} class="space-y-3">
+				<div>
+					<label class="field-label" for="stun-url">STUN URL</label>
+					<input
+						id="stun-url"
+						class="input"
+						bind:value={stunUrl}
+						placeholder="stun:turn.example.com:3478"
+					/>
+				</div>
 				<div>
 					<label class="field-label" for="turn-url">TURN URL</label>
 					<input

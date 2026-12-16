@@ -108,7 +108,7 @@ pub async fn publish(
         return (StatusCode::CONFLICT, "source already publishing").into_response();
     }
 
-    match webrtc_ingest::start_ingest(state.clone(), source_id, offer, IngestKind::Persistent).await
+    match webrtc_ingest::start_ingest(state.clone(), source_id, offer, IngestKind::Persistent, None).await
     {
         Ok(answer) => {
             let session = Uuid::new_v4();
