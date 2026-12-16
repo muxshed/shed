@@ -28,6 +28,8 @@ pub struct AppState {
     pub guest_peers: RwLock<HashMap<Uuid, Arc<webrtc::peer_connection::RTCPeerConnection>>>,
     /// WHIP publish sessions: session id -> source id, for DELETE teardown.
     pub whip_sessions: RwLock<HashMap<Uuid, Uuid>>,
+    /// Two-way guest call: feeds, subscribers and green room state.
+    pub call: crate::call::Call,
     /// Scene compositors (ffmpeg) keyed by scene id — composite a scene's layers
     pub scene_compositors: RwLock<HashMap<Uuid, tokio::process::Child>>,
     /// Headless Chrome processes for browser sources

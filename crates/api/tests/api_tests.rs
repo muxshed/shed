@@ -69,6 +69,7 @@ async fn setup() -> (axum::Router<()>, String, Arc<AppState>) {
         srt_listeners: tokio::sync::RwLock::new(std::collections::HashMap::new()),
         guest_peers: tokio::sync::RwLock::new(std::collections::HashMap::new()),
         whip_sessions: tokio::sync::RwLock::new(std::collections::HashMap::new()),
+        call: Default::default(),
         scene_compositors: tokio::sync::RwLock::new(std::collections::HashMap::new()),
         browser_sources: tokio::sync::RwLock::new(std::collections::HashMap::new()),
         program_tx,
@@ -1043,4 +1044,314 @@ async fn test_whip_teardown_unknown_session_is_noop() {
         .unwrap();
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+}
+
+// --- Two-way call tests ---
+
+mod call_client {
+    use bytes::Bytes;
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+    use webrtc::api::interceptor_registry::register_default_interceptors;
+    use webrtc::api::media_engine::MediaEngine;
+    use webrtc::api::APIBuilder;
+    use webrtc::interceptor::registry::Registry;
+    use webrtc::peer_connection::configuration::RTCConfiguration;
+    use webrtc::peer_connection::RTCPeerConnection;
+    use webrtc::rtp_transceiver::rtp_codec::{RTCRtpCodecCapability, RTPCodecType};
+    use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
+    use webrtc::rtp_transceiver::RTCRtpTransceiverInit;
+    use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
+    use webrtc::track::track_local::TrackLocal;
+
+    pub fn vp8() -> RTCRtpCodecCapability {
+        RTCRtpCodecCapability {
+            mime_type: "video/VP8".to_owned(),
+            clock_rate: 90000,
+            ..Default::default()
+        }
+    }
+
+    pub fn opus() -> RTCRtpCodecCapability {
+        RTCRtpCodecCapability {
+            mime_type: "audio/opus".to_owned(),
+            clock_rate: 48000,
+            channels: 2,
+            sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+            ..Default::default()
+        }
+    }
+
+    async fn peer() -> Arc<RTCPeerConnection> {
+        let mut m = MediaEngine::default();
+        m.register_default_codecs().unwrap();
+        let registry = register_default_interceptors(Registry::new(), &mut m).unwrap();
+        let api = APIBuilder::new()
+            .with_media_engine(m)
+            .with_interceptor_registry(registry)
+            .build();
+        Arc::new(api.new_peer_connection(RTCConfiguration::default()).await.unwrap())
+    }
+
+    async fn gathered_offer(pc: &Arc<RTCPeerConnection>) -> String {
+        let offer = pc.create_offer(None).await.unwrap();
+        let mut gather = pc.gathering_complete_promise().await;
+        pc.set_local_description(offer).await.unwrap();
+        let _ = gather.recv().await;
+        pc.local_description().await.unwrap().sdp
+    }
+
+    /// A WHEP-style receiver. Yields (kind, payload) for every RTP packet.
+    pub async fn receiver() -> (
+        Arc<RTCPeerConnection>,
+        String,
+        mpsc::UnboundedReceiver<(RTPCodecType, Bytes)>,
+    ) {
+        let pc = peer().await;
+        for kind in [RTPCodecType::Audio, RTPCodecType::Video] {
+            pc.add_transceiver_from_kind(
+                kind,
+                Some(RTCRtpTransceiverInit {
+                    direction: RTCRtpTransceiverDirection::Recvonly,
+                    send_encodings: vec![],
+                }),
+            )
+            .await
+            .unwrap();
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        pc.on_track(Box::new(move |track, _, _| {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                while let Ok((p, _)) = track.read_rtp().await {
+                    if tx.send((track.kind(), p.payload.clone())).is_err() {
+                        break;
+                    }
+                }
+            });
+            Box::pin(async {})
+        }));
+        let offer = gathered_offer(&pc).await;
+        (pc, offer, rx)
+    }
+
+    /// A publisher sending Opus and VP8 RTP with fixed payloads until dropped.
+    pub async fn publisher() -> (Arc<RTCPeerConnection>, String, tokio::task::JoinHandle<()>) {
+        let pc = peer().await;
+        let audio = Arc::new(TrackLocalStaticRTP::new(opus(), "audio".into(), "pub".into()));
+        let video = Arc::new(TrackLocalStaticRTP::new(vp8(), "video".into(), "pub".into()));
+        pc.add_track(audio.clone() as Arc<dyn TrackLocal + Send + Sync>).await.unwrap();
+        pc.add_track(video.clone() as Arc<dyn TrackLocal + Send + Sync>).await.unwrap();
+        let offer = gathered_offer(&pc).await;
+        let task = tokio::spawn(async move {
+            use webrtc::track::track_local::TrackLocalWriter;
+            for (seq, ts) in (0u16..).zip((0u32..).step_by(960)) {
+                let mut p = super::rtp_packet(seq, ts, &[0x78, 1, 2, 3]);
+                let _ = audio.write_rtp(&p).await;
+                p.payload = Bytes::from_static(&[0x10, 0, 0x9d, 1, 0x2a]);
+                p.header.marker = true;
+                let _ = video.write_rtp(&p).await;
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        });
+        (pc, offer, task)
+    }
+}
+
+fn rtp_packet(seq: u16, ts: u32, payload: &'static [u8]) -> webrtc::rtp::packet::Packet {
+    webrtc::rtp::packet::Packet {
+        header: webrtc::rtp::header::Header {
+            version: 2,
+            sequence_number: seq,
+            timestamp: ts,
+            ssrc: 1234,
+            ..Default::default()
+        },
+        payload: bytes::Bytes::from_static(payload),
+    }
+}
+
+/// Stand in for a connected guest: publish a feed and push packets into it.
+async fn fake_guest_feed(
+    state: &Arc<AppState>,
+    guest_id: uuid::Uuid,
+) -> tokio::task::JoinHandle<()> {
+    use webrtc::rtp_transceiver::rtp_codec::RTPCodecType;
+    let feed = state
+        .call
+        .publish(guest_id, "Guest".into(), Some(uuid::Uuid::new_v4()), true)
+        .await;
+    feed.set_codec(RTPCodecType::Audio, call_client::opus());
+    feed.set_codec(RTPCodecType::Video, call_client::vp8());
+    tokio::spawn(async move {
+        for (seq, ts) in (0u16..).zip((0u32..).step_by(960)) {
+            feed.push(RTPCodecType::Audio, &rtp_packet(seq, ts, &[0x78, 9, 9, 9]));
+            feed.push(RTPCodecType::Video, &rtp_packet(seq, ts, &[0x10, 0, 0x9d, 1, 0x2a]));
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+}
+
+async fn sdp_post(app: &axum::Router, uri: &str, key: Option<&str>, sdp: String) -> (StatusCode, String) {
+    let mut b = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("Content-Type", "application/sdp");
+    if let Some(k) = key {
+        b = b.header("X-API-Key", k);
+    }
+    let resp = app.clone().oneshot(b.body(Body::from(sdp)).unwrap()).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&bytes).to_string())
+}
+
+/// Wait for an audio and a video packet; returns the first audio payload.
+async fn first_media(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<(webrtc::rtp_transceiver::rtp_codec::RTPCodecType, bytes::Bytes)>,
+) -> bytes::Bytes {
+    use webrtc::rtp_transceiver::rtp_codec::RTPCodecType;
+    let mut audio = None;
+    let mut video = false;
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        while audio.is_none() || !video {
+            let (kind, payload) = rx.recv().await.expect("media channel closed");
+            match kind {
+                RTPCodecType::Audio => audio = Some(payload),
+                _ => video = true,
+            }
+        }
+    })
+    .await
+    .expect("no media within 15s");
+    audio.unwrap()
+}
+
+async fn answer(pc: &webrtc::peer_connection::RTCPeerConnection, sdp: String) {
+    let a = webrtc::peer_connection::sdp::session_description::RTCSessionDescription::answer(sdp).unwrap();
+    pc.set_remote_description(a).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_call_guest_receives_other_guest_not_self() {
+    let (app, key, state) = setup().await;
+    let a = invite_guest(&app, &key, "Ana").await;
+    let b = invite_guest(&app, &key, "Ben").await;
+    let a_id: uuid::Uuid = a["id"].as_str().unwrap().parse().unwrap();
+    let b_token = b["token"].as_str().unwrap();
+    let a_token = a["token"].as_str().unwrap();
+    let _feed = fake_guest_feed(&state, a_id).await;
+
+    // Ben sees Ana in his roster; Ana does not see herself.
+    let resp = app.clone().oneshot(Request::builder().uri(format!("/api/v1/guest/{}/call", b_token)).body(Body::empty()).unwrap()).await.unwrap();
+    let view = response_json(resp).await;
+    assert_eq!(view["participants"].as_array().unwrap().len(), 1);
+    assert_eq!(view["participants"][0]["id"], a_id.to_string());
+    let resp = app.clone().oneshot(Request::builder().uri(format!("/api/v1/guest/{}/call", a_token)).body(Body::empty()).unwrap()).await.unwrap();
+    assert!(response_json(resp).await["participants"].as_array().unwrap().is_empty());
+
+    // Ana cannot subscribe to her own feed (mix-minus).
+    let (_pc, offer, _rx) = call_client::receiver().await;
+    let (status, _) = sdp_post(&app, &format!("/api/v1/guest/{}/whep/{}", a_token, a_id), None, offer).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Ben gets Ana's audio and video over WebRTC.
+    let (pc, offer, mut rx) = call_client::receiver().await;
+    let (status, sdp) = sdp_post(&app, &format!("/api/v1/guest/{}/whep/{}", b_token, a_id), None, offer).await;
+    assert_eq!(status, StatusCode::CREATED, "{}", sdp);
+    answer(&pc, sdp).await;
+    assert_eq!(&first_media(&mut rx).await[..], &[0x78, 9, 9, 9]);
+    pc.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_call_green_room_hides_guest_and_silences_feed() {
+    let (app, key, state) = setup().await;
+    let a = invite_guest(&app, &key, "Ana").await;
+    let b = invite_guest(&app, &key, "Ben").await;
+    let a_id: uuid::Uuid = a["id"].as_str().unwrap().parse().unwrap();
+    let _feed = fake_guest_feed(&state, a_id).await;
+
+    let resp = app
+        .clone()
+        .oneshot(json_request("PUT", &format!("/api/v1/call/guests/{}/on-air", a_id), &key, Some(r#"{"on_air":false}"#)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    // Other guests can no longer reach Ana.
+    let (_pc, offer, _rx) = call_client::receiver().await;
+    let (status, _) = sdp_post(&app, &format!("/api/v1/guest/{}/whep/{}", b["token"].as_str().unwrap(), a_id), None, offer).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Her OBS feed keeps video but carries silence.
+    let feed_token = a["feed_token"].as_str().unwrap();
+    let (pc, offer, mut rx) = call_client::receiver().await;
+    let (status, sdp) = sdp_post(&app, &format!("/api/v1/feed/{}/whep", feed_token), None, offer).await;
+    assert_eq!(status, StatusCode::CREATED, "{}", sdp);
+    answer(&pc, sdp).await;
+    assert_eq!(&first_media(&mut rx).await[..], &muxshed_api::call::OPUS_SILENCE);
+    pc.close().await.unwrap();
+
+    // The host still hears her.
+    let (pc, offer, mut rx) = call_client::receiver().await;
+    let (status, sdp) = sdp_post(&app, &format!("/api/v1/call/whep/{}", a_id), Some(&key), offer).await;
+    assert_eq!(status, StatusCode::CREATED, "{}", sdp);
+    answer(&pc, sdp).await;
+    assert_eq!(&first_media(&mut rx).await[..], &[0x78, 9, 9, 9]);
+    pc.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_call_host_talkback_and_talk_to() {
+    let (app, key, _state) = setup().await;
+    let a = invite_guest(&app, &key, "Ana").await;
+    let b = invite_guest(&app, &key, "Ben").await;
+    let host = muxshed_api::call::HOST_ID;
+
+    // Host joins over WebRTC from the talkback page.
+    let (host_pc, offer, _task) = call_client::publisher().await;
+    let (status, sdp) = sdp_post(&app, "/api/v1/call/host", Some(&key), offer).await;
+    assert_eq!(status, StatusCode::CREATED, "{}", sdp);
+    answer(&host_pc, sdp).await;
+
+    // Talk to Ana only: Ben gets the host's video with silent audio.
+    let body = format!(r#"{{"guest_id":"{}"}}"#, a["id"].as_str().unwrap());
+    let resp = app.clone().oneshot(json_request("PUT", "/api/v1/call/talk-to", &key, Some(&body))).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    for (guest, expect) in [(&a, &[0x78u8, 1, 2, 3][..]), (&b, &muxshed_api::call::OPUS_SILENCE[..])] {
+        let (pc, offer, mut rx) = call_client::receiver().await;
+        let uri = format!("/api/v1/guest/{}/whep/{}", guest["token"].as_str().unwrap(), host);
+        let (status, sdp) = sdp_post(&app, &uri, None, offer).await;
+        assert_eq!(status, StatusCode::CREATED, "{}", sdp);
+        answer(&pc, sdp).await;
+        assert_eq!(&first_media(&mut rx).await[..], expect);
+        pc.close().await.unwrap();
+    }
+
+    // Host shows in the call; leaving removes it.
+    let resp = app.clone().oneshot(json_request("GET", "/api/v1/call", &key, None)).await.unwrap();
+    assert_eq!(response_json(resp).await["host_joined"], true);
+    let resp = app.clone().oneshot(json_request("DELETE", "/api/v1/call/host", &key, None)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let resp = app.clone().oneshot(json_request("GET", "/api/v1/call", &key, None)).await.unwrap();
+    assert_eq!(response_json(resp).await["host_joined"], false);
+    host_pc.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_call_feed_requires_valid_token_and_live_guest() {
+    let (app, key, _state) = setup().await;
+    let a = invite_guest(&app, &key, "Ana").await;
+    let (_pc, offer, _rx) = call_client::receiver().await;
+    let (status, _) = sdp_post(&app, "/api/v1/feed/nope/whep", None, offer.clone()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // Known feed token, guest not connected.
+    let uri = format!("/api/v1/feed/{}/whep", a["feed_token"].as_str().unwrap());
+    let (status, _) = sdp_post(&app, &uri, None, offer).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // Host endpoints need auth.
+    let req = Request::builder().method("POST").uri("/api/v1/call/talk-to").body(Body::from("{}")).unwrap();
+    assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::UNAUTHORIZED);
 }

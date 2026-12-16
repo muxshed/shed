@@ -6,6 +6,7 @@ mod audio;
 mod auth;
 pub mod failover;
 mod broadcast;
+mod call;
 pub mod channel;
 mod preview;
 pub mod destinations;
@@ -167,6 +168,12 @@ pub fn build_router(
         .route("/guests/invite", post(guests::invite))
         .route("/guests", get(guests::list))
         .route("/guests/{id}", delete(guests::delete))
+        // Two-way guest call (host side)
+        .route("/call", get(call::host_view))
+        .route("/call/host", post(call::host_join).delete(call::host_leave))
+        .route("/call/whep/{participant}", post(call::host_whep))
+        .route("/call/guests/{id}/on-air", put(call::set_on_air))
+        .route("/call/talk-to", put(call::set_talk_to))
         // Status and keys
         .route("/status", get(status::get_status))
         .route("/keys", get(keys::list).post(keys::create))
@@ -201,6 +208,12 @@ pub fn build_router(
         // Public guest join (token-scoped — no auth)
         .route("/guest/{token}", get(guests::public_info))
         .route("/guest/{token}/whip", post(guests::whip))
+        .route("/guest/{token}/call", get(call::guest_view))
+        .route("/guest/{token}/whep/{participant}", post(call::guest_whep))
+        // Per-guest OBS feed (feed token — no auth)
+        .route("/feed/{token}", get(call::feed_info))
+        .route("/feed/{token}/whep", post(call::feed_whep))
+        .route("/whep/{session}", delete(call::whep_teardown))
         .route("/whip", post(whip::publish))
         .route("/whip/{session}", delete(whip::teardown));
 

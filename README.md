@@ -33,7 +33,8 @@ This started years ago as a passion project to understand the complexities of mu
 - Stinger transitions with frame-accurate marker editing
 - Image overlays
 - Local recording
-- WebRTC guest links
+- **Two-way WebRTC guests.** Guests join by link and see and hear the host and each other,
+  with mix-minus, a green room, and a per-guest feed for OBS
 - API key authentication
 - Real-time WebSocket state feed
 - Stream Deck and Bitfocus Companion control
@@ -43,6 +44,25 @@ This started years ago as a passion project to understand the complexities of mu
 WHIP ingest lets encoders like OBS 30 and later, hardware encoders, or a browser publish
 directly over WebRTC. Create a WHIP source, then paste its URL and bearer token into your
 encoder's WHIP settings. Video is accepted as H.264 or VP8 and audio as Opus.
+
+## Two-way Guests
+
+Invite a guest under **Guests** and send them their link. Once they join they see and hear
+the host and the other guests, but never themselves (mix-minus). Use headphones.
+
+- **Talkback.** Open **Talkback** and join to talk to your guests from the browser, with
+  your mic and optionally your camera. Pick **Talk to** to speak to one guest privately.
+  Talkback never reaches program, recordings or destinations.
+- **Green room.** A guest in the green room sees and hears only the host. Their audio is
+  silent in program and in their OBS feed until you put them back on stage.
+- **OBS.** Each guest has an **OBS link**. Add it as a Browser source and tick "Control audio
+  via OBS" to get that guest's video and their own audio channel in the OBS mixer. The same
+  guest is also a WHEP endpoint at `/api/v1/feed/<feed-token>/whep`.
+- **Self-hosted.** Media is forwarded by Muxshed itself, without re-encoding. Set your own
+  STUN and TURN (for example the bundled coturn, `docker compose --profile turn up`) under
+  **Guests → Connectivity**. Only the servers listed there are used.
+
+Guests also appear as sources in the Muxshed switcher.
 
 ## Public Watch Page
 

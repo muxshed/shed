@@ -10,18 +10,21 @@
 use std::sync::Arc;
 use uuid::Uuid;
 
+use crate::call::Feed;
 use crate::state::AppState;
 use crate::webrtc_ingest::{self, IngestKind};
 
 /// Accept a guest's WHIP offer and return the SDP answer. The ephemeral source
 /// row must already exist (created by the caller); on error the caller tears it
-/// down via `stop_guest_ingest`.
+/// down via `stop_guest_ingest`. The guest's media is also published to the
+/// call through `feed`.
 pub async fn start_guest_ingest(
     state: Arc<AppState>,
     source_id: Uuid,
     offer_sdp: String,
+    feed: Arc<Feed>,
 ) -> Result<String, String> {
-    webrtc_ingest::start_ingest(state, source_id, offer_sdp, IngestKind::Guest).await
+    webrtc_ingest::start_ingest(state, source_id, offer_sdp, IngestKind::Guest, Some(feed)).await
 }
 
 /// Tear down a guest's ingest and drop its ephemeral source row.

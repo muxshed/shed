@@ -1,5 +1,6 @@
 // Licensed under the GNU Affero General Public License v3.0 — see LICENSE.
 
+import type { HostCallView } from './call';
 import type { Source, SourceKind, Destination, DestinationKind, ApiKey, Scene, Layer, LayerFit, RecordingState, StingerConfig, StingerAudio, Guest, BroadcastConfig, OutputConfig, OutputStats, AudioRouting, Asset, AssetFolder, User, ChannelConfig, WebrtcConfig, FailoverConfig, Schedule } from './types';
 
 function getSessionToken(): string {
@@ -17,6 +18,15 @@ export function clearSession() {
 
 export function hasSession(): boolean {
 	return getSessionToken().length > 0;
+}
+
+/** Auth headers for raw fetches (SDP exchanges) outside `request`. */
+export function authHeaders(): Record<string, string> {
+	const token = getSessionToken();
+	const apiKey = getApiKey();
+	if (token) return { Authorization: `Bearer ${token}` };
+	if (apiKey) return { 'X-API-Key': apiKey };
+	return {};
 }
 
 function getApiKey(): string {
@@ -302,6 +312,14 @@ export const api = {
 		request<{ id: string; name: string; token: string; url: string; status: string; created_at: string }>('/guests/invite', { method: 'POST', body: JSON.stringify({ name }) }),
 	listGuests: () => request<Guest[]>('/guests'),
 	deleteGuest: (id: string) => request<void>(`/guests/${id}`, { method: 'DELETE' }),
+
+	// Two-way guest call (talkback)
+	getCall: () => request<HostCallView>('/call'),
+	leaveCall: () => request<void>('/call/host', { method: 'DELETE' }),
+	setGuestOnAir: (guestId: string, onAir: boolean) =>
+		request<void>(`/call/guests/${guestId}/on-air`, { method: 'PUT', body: JSON.stringify({ on_air: onAir }) }),
+	setTalkTo: (guestId: string | null) =>
+		request<void>('/call/talk-to', { method: 'PUT', body: JSON.stringify({ guest_id: guestId }) }),
 
 	// Public Channel
 	getChannel: () => request<ChannelConfig>('/channel'),

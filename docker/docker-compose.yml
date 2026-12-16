@@ -21,7 +21,8 @@ services:
 
   # Optional TURN relay for WebRTC guests behind strict NAT.
   # Enable with:  docker compose --profile turn up
-  # Then set the TURN URL/username/credential under Guests -> Connectivity.
+  # Then set the STUN and TURN URLs and the TURN username/credential under
+  # Guests -> Connectivity.
   # Replace REALM/secret and the external IP for production.
   coturn:
     image: coturn/coturn:latest

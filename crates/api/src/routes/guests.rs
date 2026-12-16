@@ -23,6 +23,8 @@ pub struct GuestResponse {
     pub name: String,
     pub token: String,
     pub url: String,
+    /// Token for the guest's OBS feed page (`/feed/{feed_token}`).
+    pub feed_token: String,
     pub status: String,
     pub created_at: String,
 }
@@ -32,6 +34,7 @@ pub struct GuestListItem {
     pub id: String,
     pub name: String,
     pub token: String,
+    pub feed_token: String,
     pub status: String,
     pub created_at: String,
 }
@@ -64,10 +67,11 @@ pub async fn invite(
     let id = Uuid::new_v4();
     let token = generate_token();
 
-    sqlx::query("INSERT INTO guests (id, name, token) VALUES (?, ?, ?)")
+    sqlx::query("INSERT INTO guests (id, name, token, feed_token) VALUES (?, ?, ?, ?)")
         .bind(id.to_string())
         .bind(body.name.trim())
         .bind(&token)
+        .bind(generate_token())
         .execute(&state.db)
         .await?;
 
@@ -79,6 +83,7 @@ pub async fn invite(
             id: row.id,
             name: row.name,
             token: row.token,
+            feed_token: row.feed_token,
             status: row.status,
             created_at: row.created_at,
         }),
@@ -87,7 +92,7 @@ pub async fn invite(
 
 pub async fn list(State(state): State<Arc<AppState>>) -> Result<Json<Vec<GuestListItem>>, ApiError> {
     let rows = sqlx::query_as::<_, GuestRow>(
-        "SELECT id, name, token, status, created_at FROM guests ORDER BY created_at DESC",
+        "SELECT id, name, token, feed_token, status, created_at FROM guests ORDER BY created_at DESC",
     )
     .fetch_all(&state.db)
     .await?;
@@ -98,6 +103,7 @@ pub async fn list(State(state): State<Arc<AppState>>) -> Result<Json<Vec<GuestLi
                 id: r.id,
                 name: r.name,
                 token: r.token,
+                feed_token: r.feed_token,
                 status: r.status,
                 created_at: r.created_at,
             })
@@ -109,6 +115,9 @@ pub async fn delete(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
+    if let Ok(guest) = Uuid::parse_str(&id) {
+        state.call.forget(guest);
+    }
     let result = sqlx::query("DELETE FROM guests WHERE id = ?")
         .bind(&id)
         .execute(&state.db)
@@ -184,15 +193,18 @@ pub async fn whip(
     Path(token): Path<String>,
     offer: String,
 ) -> Response {
-    let guest = sqlx::query_as::<_, (String,)>("SELECT name FROM guests WHERE token = ?")
+    let guest = sqlx::query_as::<_, (String, String)>("SELECT id, name FROM guests WHERE token = ?")
         .bind(&token)
         .fetch_optional(&state.db)
         .await
         .ok()
         .flatten();
 
-    let Some((name,)) = guest else {
+    let Some((guest_id, name)) = guest else {
         return (StatusCode::NOT_FOUND, "guest link not found").into_response();
+    };
+    let Ok(guest_id) = Uuid::parse_str(&guest_id) else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "bad guest id").into_response();
     };
 
     // Ephemeral source row so the guest appears in the switcher while connected.
@@ -222,7 +234,13 @@ pub async fn whip(
         .execute(&state.db)
         .await;
 
-    match crate::guest_webrtc::start_guest_ingest(state.clone(), source_id, offer).await {
+    let has_video = crate::call::offer_has_video(&offer);
+    let feed = state
+        .call
+        .publish(guest_id, name, Some(source_id), has_video)
+        .await;
+
+    match crate::guest_webrtc::start_guest_ingest(state.clone(), source_id, offer, feed).await {
         Ok(answer) => Response::builder()
             .status(StatusCode::CREATED)
             .header(header::CONTENT_TYPE, "application/sdp")
@@ -254,7 +272,7 @@ fn generate_token() -> String {
 
 async fn fetch_row(state: &AppState, id: &str) -> Result<GuestRow, ApiError> {
     let row = sqlx::query_as::<_, GuestRow>(
-        "SELECT id, name, token, status, created_at FROM guests WHERE id = ?",
+        "SELECT id, name, token, feed_token, status, created_at FROM guests WHERE id = ?",
     )
     .bind(id)
     .fetch_one(&state.db)
@@ -267,6 +285,7 @@ struct GuestRow {
     id: String,
     name: String,
     token: String,
+    feed_token: String,
     status: String,
     created_at: String,
 }

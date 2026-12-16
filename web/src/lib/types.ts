@@ -218,6 +218,7 @@ export interface Guest {
 	id: string;
 	name: string;
 	token: string;
+	feed_token: string;
 	status: string;
 	created_at: string;
 }
