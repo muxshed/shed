@@ -1,0 +1,77 @@
+name: Installer
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - install.sh
+      - .github/workflows/installer.yml
+  pull_request:
+    branches: [main]
+    paths:
+      - install.sh
+      - .github/workflows/installer.yml
+
+jobs:
+  install:
+    name: Install on a fresh Ubuntu server
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lint
+        run: shellcheck install.sh
+
+      - name: Fresh install (unattended, no domain)
+        run: sudo MUXSHED_YES=1 bash install.sh
+
+      - name: Setup was completed with a random admin password
+        run: |
+          set -euxo pipefail
+          API=http://127.0.0.1:8080/api/v1
+          PW=$(sudo sed -n 's/^Password: //p' /opt/muxshed/credentials.txt)
+          test -n "$PW"
+          test "$PW" != admin
+          test "$(sudo stat -c %a /opt/muxshed/credentials.txt)" = 600
+
+          status=$(curl -fsS "$API/setup/status")
+          [[ "$status" == *'"needs_setup":false'* ]]
+
+          login=$(curl -fsS -X POST -H 'Content-Type: application/json' \
+            -d "{\"username\":\"admin\",\"password\":\"$PW\"}" "$API/auth/login")
+          [[ "$login" == *'"token"'* ]]
+
+          # The default admin/admin login must no longer work.
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+            -d '{"username":"admin","password":"admin"}' "$API/auth/login")
+          test "$code" != 200
+
+          # RTMP ingest is listening on the host.
+          rtmp=$(ss -Hltn 'sport = :1935')
+          test -n "$rtmp"
+
+      - name: Re-run (update path) keeps data and credentials
+        run: |
+          set -euxo pipefail
+          before=$(sudo sha256sum /opt/muxshed/credentials.txt)
+          sudo MUXSHED_YES=1 bash install.sh
+          test "$before" = "$(sudo sha256sum /opt/muxshed/credentials.txt)"
+          status=$(curl -fsS http://127.0.0.1:8080/api/v1/setup/status)
+          [[ "$status" == *'"needs_setup":false'* ]]
+
+      - name: Switching to a domain adds Caddy and hides port 8080
+        run: |
+          set -euxo pipefail
+          sudo MUXSHED_DOMAIN=muxshed.example.com MUXSHED_YES=1 bash install.sh
+          running=$(sudo docker ps --format '{{.Names}}')
+          [[ "$running" == *muxshed-caddy* ]]
+          sudo docker exec muxshed-caddy caddy validate --config /etc/caddy/Caddyfile
+          # The app now listens on loopback only; Caddy owns 80/443.
+          listen=$(ss -Hltn 'sport = :8080')
+          [[ "$listen" == *127.0.0.1:8080* ]]
+          [[ "$listen" != *0.0.0.0:8080* ]]
+          test -n "$(ss -Hltn 'sport = :443')"
+
+      - name: Logs on failure
+        if: failure()
+        run: cd /opt/muxshed && sudo docker compose logs --tail 200 || true
