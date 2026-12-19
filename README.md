@@ -123,6 +123,59 @@ re-encoded); the public watch page is the one transcoded output (`channel_hls.rs
 > A GStreamer compositor pipeline is in active development behind the `gstreamer` Cargo
 > feature. The media engine that ships today is ffmpeg.
 
+## Deploy on a VPS (one command)
+
+On a fresh Linux server (Ubuntu, Debian, Fedora, etc., x86_64), run:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/muxshed/shed/main/install.sh | sudo bash
+```
+
+The installer:
+
+1. Installs Docker if it's missing.
+2. Asks for an optional domain. Point the domain's DNS A record at the server first. With a
+   domain you get automatic HTTPS through Caddy and Let's Encrypt. Browser guests,
+   talkback and camera/mic need HTTPS, so use a domain if you want those features.
+3. Runs the prebuilt `ghcr.io/muxshed/shed` image from `/opt/muxshed`, so nothing is
+   compiled on the server.
+4. Opens the needed ports if `ufw` or `firewalld` is active.
+5. Completes first-run setup, sets a random admin password, and prints your login and API
+   key. They're also saved to `/opt/muxshed/credentials.txt`.
+
+To **update**, run the same command again. Your settings, database and media are kept.
+
+For unattended installs, pass settings as environment variables:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/muxshed/shed/main/install.sh \
+  | sudo MUXSHED_DOMAIN=live.example.com MUXSHED_EMAIL=you@example.com MUXSHED_YES=1 bash
+```
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `MUXSHED_DOMAIN` | *(none)* | Domain for automatic HTTPS. Empty means `http://SERVER_IP:8080` |
+| `MUXSHED_EMAIL` | *(none)* | Email for Let's Encrypt certificate notices |
+| `MUXSHED_VERSION` | `latest` | Image tag to run, e.g. `1.9.0` |
+| `MUXSHED_DIR` | `/opt/muxshed` | Install directory |
+| `MUXSHED_YES` | `0` | `1` = never prompt |
+
+Good to know:
+
+- **Ports.** If your provider has a cloud firewall (AWS, GCP, Oracle, Hetzner, etc.),
+  allow TCP 80/443 (or 8080 without a domain) and 1935 (RTMP), plus UDP 9000-9099 (SRT)
+  and UDP 32768-60999 (WebRTC guests/WHIP). The installer prints the exact list.
+- **NAT'd clouds.** If the server's public IP isn't on its network interface (AWS, GCP,
+  Oracle), add a STUN server such as `stun:stun.l.google.com:19302` under
+  **Guests → Connectivity** so WebRTC can find the public address.
+- **Files.** `/opt/muxshed/config` holds the database and `/opt/muxshed/data` holds
+  media and recordings. Back up both.
+- **Manage.** `cd /opt/muxshed`, then `docker compose logs -f`, `docker compose restart`,
+  or `docker compose down`. Change settings in `/opt/muxshed/.env` and run
+  `docker compose up -d`.
+- The container uses host networking so WebRTC can advertise the server's real address.
+  It needs Docker on Linux.
+
 ## Requirements
 
 ### Source (local development)
@@ -204,12 +257,15 @@ Same as Docker but uses `podman compose`.
 
 ### Production Docker
 
+For a server, use the [one-command installer](#deploy-on-a-vps-one-command), which runs
+the prebuilt image. To build the production image (ffmpeg-based) yourself instead:
+
 ```sh
 cd docker
 docker compose up --build
 ```
 
-Builds the production image (ffmpeg-based). Ports:
+Ports:
 
 | Port | Protocol | Purpose |
 |------|----------|---------|
